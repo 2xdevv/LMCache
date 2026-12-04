@@ -778,6 +778,9 @@ Source: ``lmcache/v1/distributed/config.py``
    * - ``--eviction-ratio``
      - ``0.2``
      - Fraction of allocated memory to evict when triggered (0.0--1.0).
+       L1 evicts whole chunks: every kv rank's and object group's copy of a
+       chunk goes together, since a lookup needs all of them, so a sweep can
+       free up to one chunk more than this fraction.
        It also sets when stores to L2 wait: new ones wait once in-flight ones
        reach ``trigger_watermark * (1 - eviction_ratio)`` of L1, so locked data
        cannot fill L1 and block new KV and prefetches. At ``1.0`` this is 0, so

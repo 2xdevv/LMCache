@@ -6,6 +6,7 @@ from __future__ import annotations
 # Standard
 from abc import abstractmethod
 from collections import Counter
+from dataclasses import replace
 from typing import TYPE_CHECKING
 import threading
 import time
@@ -181,12 +182,21 @@ class L1EvictionController(EvictionController):
                 usage,
                 watermark,
             )
+            # A lookup needs every rank's and object group's share of a
+            # chunk, so evict whole chunks: pick victims only from chunks
+            # that can go whole, then add their other shares.
             actions = self._eviction_policy.get_eviction_actions(
                 eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
+                key_eligible_filter=self._listener.whole_chunk_filter(
+                    self._l1_manager.is_key_evictable
+                ),
             )
             for action in actions:
-                self.execute_eviction_action(action)
+                keys = self._listener.take_whole_chunks(
+                    action.keys, self._l1_manager.is_key_evictable
+                )
+                if keys:
+                    self.execute_eviction_action(replace(action, keys=keys))
             self._publish_triggered(usage, watermark)
 
     def execute_eviction_action(self, action: EvictionAction):

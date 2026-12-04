@@ -9,7 +9,7 @@ Could be implemented by native code in the future
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 import enum
 
 # First Party
@@ -281,6 +281,45 @@ def is_l1_only(key: "ObjectKey") -> bool:
         True when ``key.extra_attributes[L1_ONLY_ATTRIBUTE]`` is true.
     """
     return bool(key.extra_attributes.get(L1_ONLY_ATTRIBUTE, False))
+
+
+class ChunkId(NamedTuple):
+    """Names a chunk across its shares; see :func:`chunk_id`."""
+
+    chunk_hash: bytes
+    model_name: str
+    cache_salt: str
+    tags: Mapping[str, str]
+    world_size: int
+
+
+def chunk_id(key: "ObjectKey") -> ChunkId:
+    """Return the id of ``key``'s chunk, shared by all of its shares.
+
+    A chunk is stored once per kv rank and, with separate object groups,
+    once per object group; a lookup hits the chunk only while every one of
+    these shares is present. The id is the key's identity without its rank
+    and object group. A key of another world size belongs to another
+    parallel setup and has a different id.
+
+    Args:
+        key: Any share of the chunk.
+
+    Returns:
+        The chunk's id; equal for every share of it.
+
+    Note:
+        Eviction calls this for every key L1 admits or drops, so it builds a
+        tuple rather than a validated :class:`ObjectKey`.
+    """
+    identity = key.identity
+    return ChunkId(
+        identity.chunk_hash,
+        identity.model_name,
+        identity.cache_salt,
+        identity.tags,
+        ObjectKey.WorldSizeFromKVRank(identity.kv_rank),
+    )
 
 
 @dataclass(frozen=True, init=False)

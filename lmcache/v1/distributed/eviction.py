@@ -6,9 +6,10 @@ Eviction module to determine what to evict from L1 and L2 caches.
 # Standard
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
+import threading
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import ChunkId, ObjectKey, chunk_id
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
@@ -178,14 +179,105 @@ class L1EvictionPolicy(L1ManagerListener):
 
     The actual eviction policy is provided via the constructor, keeping
     the policy logic decoupled from the listener interface.
+
+    The bridge also groups the keys it reports to the policy by chunk (see
+    :func:`chunk_id`), so :meth:`take_whole_chunks` can turn the policy's
+    victims into whole chunks.
     """
 
     def __init__(self, policy: EvictionPolicy):
         self._policy = policy
+        # Guards the map only, and is never held while calling out. It is
+        # taken inside the L1 manager's lock (listener callbacks) and inside
+        # the policy's lock (whole_chunk_filter during a sweep).
+        self._chunks_lock = threading.Lock()
+        # chunk_id -> the shares of that chunk the policy is tracking.
+        self._shares_by_chunk: dict[ChunkId, set[ObjectKey]] = {}
 
     @property
     def policy(self) -> EvictionPolicy:
         return self._policy
+
+    def whole_chunk_filter(
+        self, key_eligible_filter: Callable[[ObjectKey], bool]
+    ) -> Callable[[ObjectKey], bool]:
+        """Wrap ``key_eligible_filter`` so it accepts only whole chunks.
+
+        Pass the result to the policy's ``get_eviction_actions``. A chunk
+        whose shares are not all evictable then never supplies a victim, and
+        the policy fills the sweep from later chunks instead. Otherwise one
+        locked share, e.g. a rank whose share is being stored to L2, would
+        make the policy pick the chunk's free shares, which
+        :meth:`take_whole_chunks` must then drop, and the sweep would free
+        nothing.
+
+        Args:
+            key_eligible_filter: Returns whether one key may be evicted now.
+
+        Returns:
+            A filter that accepts a key when it and every other share of its
+            chunk pass ``key_eligible_filter``. It judges each chunk once and
+            reuses the verdict for the chunk's other shares, so make a new
+            filter for every sweep.
+        """
+        # The policy calls the filter under its own lock, which L1 listener
+        # callbacks wait for, so check each chunk's shares only once.
+        verdicts: dict[ChunkId, bool] = {}
+
+        def is_chunk_evictable(key: ObjectKey) -> bool:
+            chunk = chunk_id(key)
+            verdict = verdicts.get(chunk)
+            if verdict is None:
+                with self._chunks_lock:
+                    shares = [key, *self._shares_by_chunk.get(chunk, ())]
+                verdict = all(map(key_eligible_filter, shares))
+                verdicts[chunk] = verdict
+            return verdict
+
+        return is_chunk_evictable
+
+    def take_whole_chunks(
+        self,
+        victims: list[ObjectKey],
+        key_eligible_filter: Callable[[ObjectKey], bool],
+    ) -> list[ObjectKey]:
+        """Grow the policy's ``victims`` to whole chunks, oldest chunk first.
+
+        Each TP worker stores its own share of a chunk, so the shares enter
+        the policy in separate batches and a policy sweep can pick one rank's
+        share of many chunks. Lookup needs every share, so evicting only some
+        leaves each such chunk a miss while the rest still use L1. Each
+        victim therefore brings every share of its chunk that L1 holds, and
+        chunks are taken in the order of their first victim until at least
+        ``len(victims)`` keys are taken, so a sweep still frees about the
+        ratio the policy was asked for.
+
+        Args:
+            victims: The policy's picks, oldest first; pick them with
+                :meth:`whole_chunk_filter` so they come from chunks that can
+                go whole.
+            key_eligible_filter: Returns whether a key may be evicted now. A
+                chunk with any share it rejects, e.g. one locked since the
+                policy picked it, is left whole and skipped.
+
+        Returns:
+            The keys of the chunks taken, chunk by chunk, each chunk's
+            shares together; empty when every victim's chunk is skipped.
+        """
+        chunks: dict[ChunkId, list[ObjectKey]] = {}
+        with self._chunks_lock:
+            for victim in victims:
+                chunk = chunk_id(victim)
+                if chunk not in chunks:
+                    others = self._shares_by_chunk.get(chunk, set()) - {victim}
+                    chunks[chunk] = [victim, *others]
+        taken: list[ObjectKey] = []
+        for shares in chunks.values():
+            if len(taken) >= len(victims):
+                break
+            if all(map(key_eligible_filter, shares)):
+                taken.extend(shares)
+        return taken
 
     # L1ManagerListener implementations
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]):
@@ -200,19 +292,44 @@ class L1EvictionPolicy(L1ManagerListener):
     def on_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
         # Track keys from the moment they are reserved, so an abandoned
         # reservation (expired write lock) is evicted like any unlocked key.
+        self._add_shares(keys)
         self._policy.on_keys_reserved(keys)
 
     def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
+        self._add_shares(keys)
         self._policy.on_keys_created(keys)
 
     def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]):
+        self._remove_shares(keys)
         self._policy.on_keys_removed(keys)
 
     def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]):
+        self._add_shares(keys)
         self._policy.on_keys_created(keys)
 
     def on_l1_keys_accessed(self, keys: list[ObjectKey]):
         self._policy.on_keys_touched(keys)
+
+    def _add_shares(self, keys: list[ObjectKey]) -> None:
+        """Record ``keys`` under their chunks."""
+        with self._chunks_lock:
+            for key in keys:
+                self._shares_by_chunk.setdefault(chunk_id(key), set()).add(key)
+
+    def _remove_shares(self, keys: list[ObjectKey]) -> None:
+        """Forget ``keys``, and a chunk once its last share is gone."""
+        with self._chunks_lock:
+            for key in keys:
+                chunk = chunk_id(key)
+                shares = self._shares_by_chunk.get(chunk)
+                # Registering a listener does not replay the keys L1 already
+                # holds, so a delete can name a key never recorded here; the
+                # policies skip such keys the same way.
+                if shares is None:
+                    continue
+                shares.discard(key)
+                if not shares:
+                    del self._shares_by_chunk[chunk]
 
 
 class L2EvictionPolicy(L2AdapterListener):
