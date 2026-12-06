@@ -179,8 +179,9 @@ L2 Metrics
      - Counter (attr: ``cache_salt``)
      - Number of chunks submitted for L2 store, grouped by tenant.
    * - ``lmcache_mp.l2_store_completed``
-     - Counter (attr: ``l2_name``)
-     - Number of L2 store requests completed, labeled by adapter type.
+     - Counter (attrs: ``l2_name``, ``adapter_index``)
+     - Number of L2 store requests completed, labeled by adapter type and
+       adapter.
    * - ``lmcache_mp.l2_store_completed_objects``
      - Counter (attr: ``cache_salt``)
      - Number of chunks successfully stored to L2, grouped by tenant.
@@ -201,16 +202,19 @@ L2 Metrics
      - Counter (attr: ``cache_salt``)
      - Number of chunks successfully loaded from L2, grouped by tenant.
    * - ``lmcache_mp.l2_load_completed``
-     - Counter (attr: ``l2_name``)
-     - Number of per-adapter L2 load requests completed, labeled by adapter type.
+     - Counter (attrs: ``l2_name``, ``adapter_index``)
+     - Number of per-adapter L2 load requests completed, labeled by adapter
+       type and adapter.
    * - ``lmcache_mp.l2_evicted_objects``
      - Counter (attr: ``cache_salt``)
      - Number of chunks evicted from L2, grouped by tenant.
 
-The ``l2_name``-labeled counters (``l2_store_completed`` and
+The per-adapter counters (``l2_store_completed`` and
 ``l2_load_completed``) exist so dashboards can compute per-backend IOPS on
 demand via ``rate(lmcache_mp_l2_store_completed_requests_total{l2_name="..."}[1m])``
-(and the equivalent for loads).  No separate ``*_iops`` metric is exported;
+(and the equivalent for loads).  When two adapters share a type, such as a
+local and a shared ``fs`` tier, select or group by ``adapter_index`` as well
+to see each one.  No separate ``*_iops`` metric is exported;
 keeping the raw counter lets dashboard users pick their own window.
 
 Failure & Health Counters
@@ -626,10 +630,12 @@ latency*, not raw transfer rate. Use these histograms to compare
 adapter types and catch regressions; use the L0↔L1 histograms when you
 need pure copy-time throughput.
 
-All L1↔L2 throughput histograms carry a single ``l2_name`` OTel
-attribute — the registered adapter type (e.g. ``"fs"``, ``"nixl_store"``,
-``"mooncake_store"``) — enabling per-backend slicing in Prometheus (e.g.
-``lmcache_mp_l2_store_throughput_GB_per_second{l2_name="nixl_store"}``).
+All L1↔L2 throughput histograms carry two OTel attributes: ``l2_name``,
+the registered adapter type (e.g. ``"fs"``, ``"nixl_store"``,
+``"mooncake_store"``), and ``adapter_index``, which separates two adapters
+of the same type.  ``sum by (l2_name)`` slices per backend type (e.g.
+``lmcache_mp_l2_store_throughput_GB_per_second{l2_name="nixl_store"}``);
+``sum by (l2_name, adapter_index)`` slices per adapter.
 
 .. list-table::
    :header-rows: 1
@@ -732,15 +738,19 @@ Adapters with no in-flight work emit no datapoint for that scrape.
        eviction watermark (default ``0.8``) to read whether the
        eviction loop is below or above its trigger threshold.
    * - ``lmcache_mp.l2_usage_bytes``
-     - ObservableGauge (attr: ``l2_name``)
+     - ObservableGauge (attrs: ``l2_name``, ``adapter_index``, ``shared``)
      - Bytes currently held in each L2 adapter, sampled at scrape time
        from ``adapter.get_usage()``.  One observation per configured
        adapter, tagged by ``l2_name`` (the adapter type, e.g. ``"fs"``,
-       ``"nixl_store"``, ``"mooncake_store"``).  Parallel to
+       ``"nixl_store"``, ``"mooncake_store"``), ``adapter_index`` (so a
+       local and a shared adapter of the same type report separately)
+       and ``shared`` (the adapter's ``shared`` setting; every instance
+       mounting a shared pool reports the same bytes, so filter
+       ``shared="false"`` before summing usage across nodes).  Parallel to
        ``l1_memory_usage_bytes`` for the L2 tier — use it to see how
        much each L2 backend currently holds.  Adapters whose
        ``get_usage()`` raises are skipped silently rather than poisoning
-       the observation, so a missing datapoint for one ``l2_name`` can
+       the observation, so a missing datapoint for one adapter can
        mean either "not configured" or "adapter errored on this
        scrape" — cross-check with the L2 store/load counters.
    * - ``lmcache_mp.num_inflight_l2_stores``

@@ -3,7 +3,8 @@
 """L1↔L2 throughput metrics subscriber.
 
 Emits two OTel histograms in GB/s, labeled by ``l2_name`` (the registered
-adapter type, e.g. ``"fs"``, ``"nixl_store"``):
+adapter type, e.g. ``"fs"``, ``"nixl_store"``) and ``adapter_index`` (the
+adapter's id, which separates two adapters of the same type):
   - ``lmcache_mp.l2_store_throughput``  — L1→L2 store
   - ``lmcache_mp.l2_load_throughput``   — L2→L1 load
 
@@ -13,7 +14,7 @@ Implementation:
   - Load path correlates ``L2_LOAD_TASK_SUBMITTED`` → ``L2_LOAD_TASK_COMPLETED``
     by ``(request_id, adapter_index)``.  One prefetch request may fan out
     across multiple adapters, so per-adapter correlation is required to
-    attribute throughput to the right ``l2_name``.
+    attribute throughput to the right adapter.
   - ``total_bytes`` is read from the SUBMITTED event and cached in the
     subscriber's pending dict alongside the start timestamp, so the
     COMPLETED event does not need to carry it.  This keeps the byte
@@ -35,6 +36,7 @@ from opentelemetry import metrics
 # First Party
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventCallback, EventSubscriber
+from lmcache.v1.mp_observability.subscribers.metrics.l2 import l2_adapter_attrs
 
 
 class L2ThroughputSubscriber(EventSubscriber):
@@ -183,9 +185,4 @@ class L2ThroughputSubscriber(EventSubscriber):
         if dt <= 0:
             return
 
-        l2_name = event.metadata.get("l2_name")
-        attrs: dict[str, Any] = {}
-        if l2_name is not None:
-            attrs["l2_name"] = str(l2_name)
-
-        hist.record(effective_bytes / dt / 1e9, attributes=attrs)
+        hist.record(effective_bytes / dt / 1e9, attributes=l2_adapter_attrs(event))

@@ -434,3 +434,32 @@ class TestEventBusIntegration:
         assert _total_count(_STORE_METRIC) == count_before + 1
         attrs = _attrs_of_nonzero_dps(_STORE_METRIC)
         assert any(a.get("l2_name") == "fs" for a in attrs)
+
+    def test_same_type_adapters_record_separate_series(self):
+        # A local and a shared ``fs`` tier must not share one histogram
+        # series, or neither tier's throughput can be read on its own.
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=100))
+        bus.register_subscriber(L2ThroughputSubscriber())
+
+        bus.start()
+        for adapter_index in (3, 4):
+            bus.publish(
+                _store_submitted(
+                    task_id=88,
+                    t=200.0,
+                    adapter_index=adapter_index,
+                    l2_name="fs",
+                    total_bytes=1_000_000_000,
+                )
+            )
+            bus.publish(
+                _store_completed(
+                    task_id=88, t=200.1, adapter_index=adapter_index, l2_name="fs"
+                )
+            )
+        time.sleep(_DRAIN_WAIT)
+        bus.stop()
+
+        attrs = _attrs_of_nonzero_dps(_STORE_METRIC)
+        assert {"l2_name": "fs", "adapter_index": 3} in attrs
+        assert {"l2_name": "fs", "adapter_index": 4} in attrs

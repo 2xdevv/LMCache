@@ -271,13 +271,15 @@ class StorageManager:
             cleanup.callback(self._prefetch_controller.stop)
 
             # L2 usage gauge — one observation per adapter, tagged by
-            # ``l2_name``.  Parallel to the L1 ``l1_memory_usage_bytes`` gauge.
+            # ``l2_name``, ``adapter_index`` and ``shared``.  Parallel to the
+            # L1 ``l1_memory_usage_bytes`` gauge.
             register_gauge(
                 "lmcache.l2",
                 "lmcache_mp.l2_usage_bytes",
                 (
                     "Bytes currently held in each L2 adapter, tagged by "
-                    "``l2_name`` (one observation per adapter)."
+                    "``l2_name``, ``adapter_index`` and ``shared`` (one "
+                    "observation per adapter)."
                 ),
                 self.get_l2_usages,
             )
@@ -815,26 +817,37 @@ class StorageManager:
         """Per-adapter L2 usage in OTel-observation shape.
 
         Backing data for the ``lmcache_mp.l2_usage_bytes`` observable
-        gauge.  One entry per configured adapter.
+        gauge.  One entry per active adapter.  Each entry carries the
+        adapter's stable ``adapter_index`` next to ``l2_name``, so two
+        adapters of the same type (for example a local and a shared
+        ``fs`` tier) produce distinct series instead of overwriting each
+        other in the gauge.
 
         Returns:
-            A list of ``(total_bytes_used, {"l2_name": <type_name>})``
-            tuples — empty when no L2 adapters are configured.  Adapters
-            whose ``get_usage()`` raises are skipped (the gauge prefers
+            A list of ``(total_bytes_used, {"l2_name": <type_name>,
+            "adapter_index": <id>, "shared": <bool>})`` tuples — empty
+            when no L2 adapters are configured.  Adapters whose
+            ``get_usage()`` raises are skipped (the gauge prefers
             silence over a poison observation).
         """
         return [
-            (int(usage.total_bytes_used), {"l2_name": type_name})
-            for type_name, usages in self.get_l2_usages_by_type().items()
-            for usage in usages
+            (
+                int(usage.total_bytes_used),
+                {
+                    "l2_name": desc.type_name,
+                    "adapter_index": adapter_id,
+                    "shared": bool(desc.config.shared),
+                },
+            )
+            for adapter_id, desc, usage in self._snapshot_usages()
         ]
 
     def get_l2_usages_by_type(self) -> dict[str, list[AdapterUsage]]:
         """Per-adapter usage snapshots grouped by adapter type name.
 
         Backing data for usage telemetry's per-connector presence and
-        occupancy reporting and for the :meth:`get_l2_usages` gauge.
-        Adapters whose ``get_usage()`` raises are skipped.
+        occupancy reporting.  Adapters whose ``get_usage()`` raises are
+        skipped.
 
         Returns:
             Mapping from adapter type name (e.g. ``"dax"``) to one usage
@@ -842,7 +855,22 @@ class StorageManager:
             adapters are configured.
         """
         out_by_type: dict[str, list[AdapterUsage]] = {}
-        for _adapter_id, desc, adapter in self._snapshot_adapters():
+        for _adapter_id, desc, usage in self._snapshot_usages():
+            out_by_type.setdefault(desc.type_name, []).append(usage)
+        return out_by_type
+
+    def _snapshot_usages(
+        self,
+    ) -> list[tuple[int, L2AdapterDescriptor, AdapterUsage]]:
+        """Collect ``get_usage()`` from every active adapter.
+
+        Returns:
+            ``(adapter_id, descriptor, usage)`` per active adapter, in
+            ascending adapter-id order.  Adapters whose ``get_usage()``
+            raises are logged and skipped.
+        """
+        out: list[tuple[int, L2AdapterDescriptor, AdapterUsage]] = []
+        for adapter_id, desc, adapter in self._snapshot_adapters():
             try:
                 usage = adapter.get_usage()
             except Exception:
@@ -851,8 +879,8 @@ class StorageManager:
                     desc.type_name,
                 )
                 continue
-            out_by_type.setdefault(desc.type_name, []).append(usage)
-        return out_by_type
+            out.append((adapter_id, desc, usage))
+        return out
 
     def publish_capacity(self) -> None:
         """Announce the current capacity topology on the event bus.

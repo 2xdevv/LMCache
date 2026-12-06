@@ -393,12 +393,12 @@ class TestL2MetricsSubscriptions:
 
 
 # ---------------------------------------------------------------------------
-# l2_name-labeled counters (for per-backend IOPS via rate())
+# Per-adapter labeled counters (for per-backend IOPS via rate())
 # ---------------------------------------------------------------------------
 
 
-class TestL2NameLabeledCounters:
-    def test_store_completed_carries_l2_name(self, bus, subscriber):
+class TestPerAdapterLabeledCounters:
+    def test_store_completed_carries_adapter_labels(self, bus, subscriber):
         bus.start()
         before = _read_counters_by_attrs().get("lmcache_mp.l2_store_completed", {})
         keys = _make_keys(5)
@@ -420,10 +420,10 @@ class TestL2NameLabeledCounters:
         bus.stop()
 
         after = _read_counters_by_attrs().get("lmcache_mp.l2_store_completed", {})
-        fs_key = (("l2_name", "fs"),)
+        fs_key = (("adapter_index", 0), ("l2_name", "fs"))
         assert after.get(fs_key, 0) == before.get(fs_key, 0) + 1
 
-    def test_load_task_completed_carries_l2_name(self, bus, subscriber):
+    def test_load_task_completed_carries_adapter_labels(self, bus, subscriber):
         bus.start()
         before = _read_counters_by_attrs().get("lmcache_mp.l2_load_completed", {})
         bus.publish(
@@ -441,13 +441,20 @@ class TestL2NameLabeledCounters:
         bus.stop()
 
         after = _read_counters_by_attrs().get("lmcache_mp.l2_load_completed", {})
-        nixl_key = (("l2_name", "nixl_store"),)
+        nixl_key = (("adapter_index", 1), ("l2_name", "nixl_store"))
         assert after.get(nixl_key, 0) == before.get(nixl_key, 0) + 1
 
-    def test_different_l2_names_accumulate_independently(self, bus, subscriber):
+    @pytest.mark.parametrize(
+        "second_l2_name",
+        ["nixl_store", "fs"],
+        ids=["different_types", "same_type"],
+    )
+    def test_adapters_accumulate_independently(self, bus, subscriber, second_l2_name):
+        # Same type covers a local and a shared ``fs`` tier: without
+        # ``adapter_index`` both would count into one series.
         bus.start()
         before = _read_counters_by_attrs().get("lmcache_mp.l2_load_completed", {})
-        # 3x fs, 2x nixl_store completions.
+        # 3x adapter 0, 2x adapter 1 completions.
         for _ in range(3):
             bus.publish(
                 Event(
@@ -468,7 +475,7 @@ class TestL2NameLabeledCounters:
                         "request_id": 1,
                         "adapter_index": 1,
                         "task_id": 1,
-                        "l2_name": "nixl_store",
+                        "l2_name": second_l2_name,
                     },
                 )
             )
@@ -476,10 +483,10 @@ class TestL2NameLabeledCounters:
         bus.stop()
 
         after = _read_counters_by_attrs().get("lmcache_mp.l2_load_completed", {})
-        fs_key = (("l2_name", "fs"),)
-        nixl_key = (("l2_name", "nixl_store"),)
-        assert after.get(fs_key, 0) == before.get(fs_key, 0) + 3
-        assert after.get(nixl_key, 0) == before.get(nixl_key, 0) + 2
+        first_key = (("adapter_index", 0), ("l2_name", "fs"))
+        second_key = (("adapter_index", 1), ("l2_name", second_l2_name))
+        assert after.get(first_key, 0) == before.get(first_key, 0) + 3
+        assert after.get(second_key, 0) == before.get(second_key, 0) + 2
 
 
 # ---------------------------------------------------------------------------

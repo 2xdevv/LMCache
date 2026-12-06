@@ -181,7 +181,7 @@ contribute to histograms; counters above always count all events.
 |---|---|---|---|---|
 | `lmcache_mp.l2_store_submitted` | `lmcache_mp_l2_store_submitted_requests_total` | Counter | `L2_STORE_SUBMITTED` | +1 per event |
 | `lmcache_mp.l2_store_submitted_objects` | `lmcache_mp_l2_store_submitted_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_SUBMITTED` | `+count` per `cache_salt` via `key_count_per_salt` |
-| `lmcache_mp.l2_store_completed` | `lmcache_mp_l2_store_completed_requests_total` | Counter (attr: `l2_name`) | `L2_STORE_COMPLETED` | +1 per event |
+| `lmcache_mp.l2_store_completed` | `lmcache_mp_l2_store_completed_requests_total` | Counter (attrs: `l2_name`, `adapter_index`) | `L2_STORE_COMPLETED` | +1 per event |
 | `lmcache_mp.l2_store_completed_objects` | `lmcache_mp_l2_store_completed_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_COMPLETED` | `+count` per `cache_salt` via `key_count_per_salt` |
 
 **What it answers:** How many chunks are being pushed to L2? What fraction fail?
@@ -197,16 +197,17 @@ contribute to histograms; counters above always count all events.
 | `lmcache_mp.l2_prefetch_load_submitted` | `lmcache_mp_l2_prefetch_load_submitted_requests_total` | Counter | `L2_PREFETCH_LOAD_SUBMITTED` | `+adapter_count` (per-adapter task count) |
 | `lmcache_mp.l2_prefetch_load_submitted_objects` | `lmcache_mp_l2_prefetch_load_submitted_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_PREFETCH_LOAD_SUBMITTED` | `+count` per `cache_salt` via `key_count_per_salt` |
 | `lmcache_mp.l2_prefetch_load_completed` | `lmcache_mp_l2_prefetch_load_completed_chunks_total` | Counter (attr: `cache_salt`) | `L2_PREFETCH_LOAD_COMPLETED` | `+count` per `cache_salt` via `key_count_per_salt` |
-| `lmcache_mp.l2_load_completed` | `lmcache_mp_l2_load_completed_requests_total` | Counter (attr: `l2_name`) | `L2_LOAD_TASK_COMPLETED` | +1 per event |
+| `lmcache_mp.l2_load_completed` | `lmcache_mp_l2_load_completed_requests_total` | Counter (attrs: `l2_name`, `adapter_index`) | `L2_LOAD_TASK_COMPLETED` | +1 per event |
 
 **What it answers:** How effective is L2 prefetching? What is the L2 hit rate?
 
 Requests that L1 alone serves submit no L2 lookup, so neither
 `l2_prefetch_lookup` counter includes them.
 
-**Per-backend IOPS.**  `lmcache_mp.l2_store_completed` (attr `l2_name`) counts
-completed L1→L2 store tasks; `lmcache_mp.l2_load_completed` (attr `l2_name`)
-counts completed per-adapter L2→L1 load tasks.  Derive per-backend ops/sec on
+**Per-backend IOPS.**  `lmcache_mp.l2_store_completed` (attrs `l2_name`,
+`adapter_index`) counts completed L1→L2 store tasks;
+`lmcache_mp.l2_load_completed` (same attrs) counts completed per-adapter
+L2→L1 load tasks.  `adapter_index` separates two adapters of the same type.  Derive per-backend ops/sec on
 the dashboard with
 `rate(lmcache_mp_l2_store_completed_requests_total{l2_name="..."}[1m])`
 (and the equivalent for loads).  No separate `*_iops` metric is exported — the
@@ -507,10 +508,12 @@ time. Treat the value as *bytes / end-to-end latency*, not raw transfer
 rate — useful for comparing adapter types and tracking regressions, not
 for validating peak fabric bandwidth.
 
-All throughput histograms carry a single `l2_name` OTel attribute — the
-registered adapter type (e.g. `"fs"`, `"nixl_store"`, `"mooncake_store"`)
-— enabling per-adapter-type slicing in Prometheus (e.g.
-`lmcache_mp_l2_store_throughput_gbs{l2_name="nixl_store"}`).
+All throughput histograms carry two OTel attributes: `l2_name`, the
+registered adapter type (e.g. `"fs"`, `"nixl_store"`, `"mooncake_store"`),
+and `adapter_index`, which separates two adapters of the same type.  Slice
+per adapter type with `sum by (l2_name)` (e.g.
+`lmcache_mp_l2_store_throughput_gbs{l2_name="nixl_store"}`) or per adapter
+with `sum by (l2_name, adapter_index)`.
 
 **Store-path fast-path accounting.** Some adapters skip the write when
 a key is already present in the backend, collapsing
@@ -604,24 +607,28 @@ configured adapter; for the in-flight gauges, only adapters with work).
 Adapters with no in-flight work emit no datapoint for the three
 in-flight gauges.
 
-`lmcache_mp.l2_usage_bytes` carries a single `l2_name` attribute — the
-adapter's registered type name (e.g. `"fs"`, `"mock"`,
-`"nixl_store"`).  The three in-flight metrics carry two attributes
-that disambiguate adapters even when more than one is registered with
-the same backend type — same shape as the existing
-`lmcache_mp.l2_store_completed` counter:
+All four L2 gauges carry two attributes that disambiguate adapters even
+when more than one is registered with the same backend type — same shape
+as the `lmcache_mp.l2_store_completed` counter:
 
 - `l2_name` — the registered adapter type (e.g. `"fs"`, `"mock"`,
   `"nixl_store"`).
 - `adapter_index` — position in the `StoreController`/`PrefetchController`
   adapter list.  Distinguishes two adapters of the same type (e.g.
-  `fs[0]` and `fs[1]`).
+  `fs[0]` and `fs[1]`).  Without it, a local and a shared
+  `nixl_store_dynamic` adapter would emit identical attribute sets and the
+  gauge would keep only the last adapter's value.
+
+`lmcache_mp.l2_usage_bytes` also carries `shared`, the adapter's `shared`
+config flag.  Every instance that mounts a shared pool reports the same
+pool bytes, so fleet dashboards filter `shared="false"` before summing
+usage across nodes.
 
 | OTel metric name | Prometheus name | Type | Source of truth | Calculation |
 |---|---|---|---|---|
 | `lmcache_mp.l1_memory_usage_bytes` | `lmcache_mp_l1_memory_usage_bytes` | ObservableGauge | `BaseL1Manager.get_memory_usage()` | Bytes currently held in L1 at scrape time |
 | `lmcache_mp.l1_staging_bytes` | `lmcache_mp_l1_staging_bytes` | ObservableGauge | `BaseL1Manager.get_staging_memory_usage()` | Bytes held by L1 staging objects (write-reserved, not yet admitted: in-flight stores and L2 prefetch loads) at scrape time; a subset of `l1_memory_usage_bytes` |
-| `lmcache_mp.l2_usage_bytes` | `lmcache_mp_l2_usage_bytes` | ObservableGauge (attr: `l2_name`) | `StorageManager.get_l2_usages()` (calls `L2AdapterInterface.get_usage().total_bytes_used`) | Per-adapter bytes currently held in L2 at scrape time; one observation per configured adapter.  Adapters whose `get_usage()` raises are skipped silently. |
+| `lmcache_mp.l2_usage_bytes` | `lmcache_mp_l2_usage_bytes` | ObservableGauge (attrs: `l2_name`, `adapter_index`, `shared`) | `StorageManager.get_l2_usages()` (calls `L2AdapterInterface.get_usage().total_bytes_used`) | Per-adapter bytes currently held in L2 at scrape time; one observation per configured adapter.  Adapters whose `get_usage()` raises are skipped silently. |
 | `lmcache_mp.num_inflight_l2_stores` | `lmcache_mp_num_inflight_l2_stores` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `StoreController.get_inflight_count_by_adapter()` | Snapshot of in-flight L2 store tasks grouped by adapter |
 | `lmcache_mp.num_inflight_l2_loads` | `lmcache_mp_num_inflight_l2_loads` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `PrefetchController.get_inflight_load_state_by_adapter()` | Per-adapter count from the same snapshot |
 | `lmcache_mp.inflight_load_memory_usage_bytes` | `lmcache_mp_inflight_load_memory_usage_bytes` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `PrefetchController.get_inflight_load_state_by_adapter()` | Per-adapter reserved bytes from the same snapshot |

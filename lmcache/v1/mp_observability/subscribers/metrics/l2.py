@@ -19,14 +19,31 @@ from lmcache.v1.mp_observability.subscribers.metrics.utils import (
 )
 
 
-def _l2_name_attrs(event: Event) -> dict[str, Any]:
-    """Build ``{"l2_name": ...}`` if the event carries an ``l2_name``
-    metadata key, else ``{}``.  Keeps the counter dimensionless when
-    the emission site hasn't been updated to carry the label yet."""
+def l2_adapter_attrs(event: Event) -> dict[str, Any]:
+    """Build the per-adapter OTel attributes for an L2 event.
+
+    Returns ``{"l2_name": ..., "adapter_index": ...}`` with each key present
+    only when the event carries it.  ``l2_name`` alone is the adapter type,
+    so two adapters of one type (for example a local and a shared ``fs``
+    tier) would share a series; ``adapter_index`` keeps them apart.  Missing
+    keys are omitted so the metric stays dimensionless when an emission
+    site does not carry them.
+
+    Args:
+        event: An L2 event whose metadata may hold ``l2_name`` and
+            ``adapter_index``.
+
+    Returns:
+        The attribute dict, possibly empty.
+    """
+    attrs: dict[str, Any] = {}
     l2_name = event.metadata.get("l2_name")
-    if l2_name is None:
-        return {}
-    return {"l2_name": str(l2_name)}
+    if l2_name is not None:
+        attrs["l2_name"] = str(l2_name)
+    adapter_index = event.metadata.get("adapter_index")
+    if adapter_index is not None:
+        attrs["adapter_index"] = int(adapter_index)
+    return attrs
 
 
 class L2MetricsSubscriber(EventSubscriber):
@@ -35,19 +52,21 @@ class L2MetricsSubscriber(EventSubscriber):
     Metrics:
     - ``lmcache_mp.l2_store_submitted`` — store requests submitted to L2
     - ``lmcache_mp.l2_store_submitted_objects`` — chunks submitted for L2 store
-    - ``lmcache_mp.l2_store_completed`` — store requests completed (attr: ``l2_name``)
+    - ``lmcache_mp.l2_store_completed`` — store requests completed
+      (attrs: ``l2_name``, ``adapter_index``)
     - ``lmcache_mp.l2_store_completed_objects`` — chunks successfully stored to L2
     - ``lmcache_mp.l2_load_completed`` — per-adapter load tasks completed
-      (attr: ``l2_name``)
+      (attrs: ``l2_name``, ``adapter_index``)
     - ``lmcache_mp.l2_prefetch_lookup`` — prefetch lookup requests
     - ``lmcache_mp.l2_prefetch_lookup_objects`` — chunks submitted for lookup
     - ``lmcache_mp.l2_prefetch_load_submitted`` — load tasks submitted
     - ``lmcache_mp.l2_prefetch_load_submitted_objects`` — chunks submitted for load
     - ``lmcache_mp.l2_prefetch_load_completed`` — chunks successfully loaded from L2
 
-    The ``l2_name``-labeled counters (``l2_store_completed``, ``l2_load_completed``)
+    The per-adapter counters (``l2_store_completed``, ``l2_load_completed``)
     let dashboards compute per-backend IOPS via
-    ``rate(<counter>_total{l2_name="..."}[1m])``.
+    ``rate(<counter>_total{l2_name="..."}[1m])``, or per adapter by also
+    selecting ``adapter_index`` when two adapters share a type.
     """
 
     def __init__(self) -> None:
@@ -76,7 +95,8 @@ class L2MetricsSubscriber(EventSubscriber):
         )
 
         # Per-adapter load task counter (for IOPS via rate()).
-        # Labeled by ``l2_name`` so dashboards can slice per backend.
+        # Labeled by ``l2_name`` and ``adapter_index`` so dashboards can
+        # slice per backend and per adapter.
         self._load_completed = meter.create_counter(
             "lmcache_mp.l2_load_completed",
             description="Total L2 load tasks completed (per-adapter)",
@@ -138,15 +158,14 @@ class L2MetricsSubscriber(EventSubscriber):
         )
 
     def _on_store_completed(self, event: Event) -> None:
-        attrs = _l2_name_attrs(event)
-        self._store_completed.add(1, attributes=attrs)
+        self._store_completed.add(1, attributes=l2_adapter_attrs(event))
         emit_salt_counts(
             self._store_completed_objects,
             event.metadata.get("key_count_per_salt", {}),
         )
 
     def _on_load_task_completed(self, event: Event) -> None:
-        self._load_completed.add(1, attributes=_l2_name_attrs(event))
+        self._load_completed.add(1, attributes=l2_adapter_attrs(event))
 
     def _on_lookup_submitted(self, event: Event) -> None:
         self._prefetch_lookup_submitted.add(1)
