@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,12 @@
 namespace lmcache {
 namespace connector {
 namespace {
+
+// With poll_sleep_us set, a transfer is still polled without sleeping for this
+// long after it is posted, so short transfers see no added latency. The window
+// is a time budget, not a growing backoff: with timer slack, a backoff's
+// longer sleeps overshoot mid-size transfers.
+constexpr auto kTransferSpinWindow = std::chrono::microseconds(500);
 
 std::atomic<uint64_t> next_file_device_id{1};
 std::atomic<uint64_t> next_temporary_id{1};
@@ -197,7 +204,10 @@ class TransferRequest {
   TransferRequest(const TransferRequest&) = delete;
   TransferRequest& operator=(const TransferRequest&) = delete;
 
-  void execute(const std::atomic<bool>& stop) {
+  // Runs the transfer to completion. A zero poll_sleep polls without sleeping.
+  void execute(const std::atomic<bool>& stop,
+               std::chrono::microseconds poll_sleep) {
+    const auto posted_at = std::chrono::steady_clock::now();
     nixl_status_t status = agent_.postXferReq(handle_);
     if (status < NIXL_SUCCESS) {
       check_nixl(status, "NIXL transfer submission");
@@ -207,7 +217,13 @@ class TransferRequest {
         throw std::runtime_error("NIXL transfer cancelled during shutdown");
       }
       status = agent_.getXferStatus(handle_);
-      if (status == NIXL_IN_PROG) std::this_thread::yield();
+      if (status != NIXL_IN_PROG) break;
+      if (poll_sleep.count() == 0 ||
+          std::chrono::steady_clock::now() - posted_at < kTransferSpinWindow) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(poll_sleep);
+      }
     }
     check_nixl(status, "NIXL transfer progress");
   }
@@ -222,7 +238,8 @@ void execute_transfer(nixlAgent& agent, nixlBackendH* backend,
                       const nixl_xfer_dlist_t& local_descriptors,
                       const nixl_reg_dlist_t& storage_registration,
                       const nixl_xfer_dlist_t& storage_descriptors,
-                      const std::atomic<bool>& stop) {
+                      const std::atomic<bool>& stop,
+                      std::chrono::microseconds poll_sleep) {
   if (local_descriptors.isEmpty()) return;
   if (local_descriptors.descCount() != storage_descriptors.descCount()) {
     throw std::runtime_error("NIXL descriptor lists have different sizes");
@@ -232,7 +249,7 @@ void execute_transfer(nixlAgent& agent, nixlBackendH* backend,
   PreparedDlist storage(agent, backend, agent_name, storage_descriptors);
   TransferRequest request(agent, backend, operation, local, storage,
                           static_cast<size_t>(local_descriptors.descCount()));
-  request.execute(stop);
+  request.execute(stop, poll_sleep);
 }
 
 bool parse_bool_parameter(
@@ -243,6 +260,22 @@ bool parse_bool_parameter(
   if (iterator->second == "true") return true;
   if (iterator->second == "false") return false;
   throw std::runtime_error(name + " must be 'true' or 'false'");
+}
+
+std::chrono::microseconds parse_poll_sleep(
+    const std::unordered_map<std::string, std::string>& parameters) {
+  auto iterator = parameters.find("poll_sleep_us");
+  if (iterator == parameters.end()) return std::chrono::microseconds(0);
+  const std::string& text = iterator->second;
+  uint32_t value = 0;
+  auto [end, error] =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc() || end != text.data() + text.size()) {
+    throw std::runtime_error(
+        "poll_sleep_us must be a whole number of microseconds from 0 to "
+        "4294967295");
+  }
+  return std::chrono::microseconds(value);
 }
 
 std::vector<uint8_t> query_storage(nixlAgent& agent, nixlBackendH* backend,
@@ -276,7 +309,8 @@ class NixlFileStorage final : public NixlStorageStrategy {
       : use_direct_io_(
             parse_bool_parameter(backend_params, "use_direct_io", false)),
         shard_directories_(
-            parse_bool_parameter(backend_params, "shard_dirs", false)) {
+            parse_bool_parameter(backend_params, "shard_dirs", false)),
+        poll_sleep_(parse_poll_sleep(backend_params)) {
     auto path = backend_params.find("file_path");
     if (path == backend_params.end() || path->second.empty()) {
       throw std::runtime_error(
@@ -325,7 +359,7 @@ class NixlFileStorage final : public NixlStorageStrategy {
     }
 
     execute_transfer(agent, backend, agent_name, NIXL_WRITE, local,
-                     registration, storage, stop);
+                     registration, storage, stop, poll_sleep_);
 
     std::vector<std::filesystem::path> published;
     try {
@@ -380,7 +414,7 @@ class NixlFileStorage final : public NixlStorageStrategy {
 
     try {
       execute_transfer(agent, backend, agent_name, NIXL_READ, local,
-                       registration, storage, stop);
+                       registration, storage, stop, poll_sleep_);
       std::fill(results.begin(), results.end(), 1);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "[LMCache NIXL GET] %s\n", error.what());
@@ -430,6 +464,7 @@ class NixlFileStorage final : public NixlStorageStrategy {
   size_t direct_io_alignment_ = 0;
   bool use_direct_io_;
   bool shard_directories_;
+  std::chrono::microseconds poll_sleep_;
 };
 
 class NixlObjectStorage final : public NixlStorageStrategy {
@@ -437,7 +472,8 @@ class NixlObjectStorage final : public NixlStorageStrategy {
   explicit NixlObjectStorage(
       const std::unordered_map<std::string, std::string>& backend_params)
       : shard_directories_(
-            parse_bool_parameter(backend_params, "shard_dirs", false)) {}
+            parse_bool_parameter(backend_params, "shard_dirs", false)),
+        poll_sleep_(parse_poll_sleep(backend_params)) {}
 
   void store(nixlAgent& agent, nixlBackendH* backend,
              const std::string& agent_name,
@@ -457,7 +493,7 @@ class NixlObjectStorage final : public NixlStorageStrategy {
       storage.addDesc(object_descriptor);
     }
     execute_transfer(agent, backend, agent_name, NIXL_WRITE, local,
-                     registration, storage, stop);
+                     registration, storage, stop, poll_sleep_);
   }
 
   std::vector<uint8_t> load(nixlAgent& agent, nixlBackendH* backend,
@@ -489,7 +525,7 @@ class NixlObjectStorage final : public NixlStorageStrategy {
     }
     try {
       execute_transfer(agent, backend, agent_name, NIXL_READ, local,
-                       registration, storage, stop);
+                       registration, storage, stop, poll_sleep_);
       for (size_t index : selected_indices) results[index] = 1;
     } catch (const std::exception& error) {
       std::fprintf(stderr, "[LMCache NIXL GET] %s\n", error.what());
@@ -522,6 +558,7 @@ class NixlObjectStorage final : public NixlStorageStrategy {
 
  private:
   bool shard_directories_;
+  std::chrono::microseconds poll_sleep_;
 };
 
 }  // namespace

@@ -88,6 +88,34 @@ validate buffers
   -> publish or report per-key load results
 ```
 
+NIXL reports progress only through `getXferStatus`, so the worker polls the
+posted request. By default it polls back to back, yielding between polls. That
+gives the lowest latency, but each worker waiting on a long read or write keeps
+a full core busy while the storage does the work.
+
+`backend_params.poll_sleep_us` trades some latency for that CPU time. When it
+is above zero, the worker still polls back to back for the first 500 µs after
+posting, then sleeps `poll_sleep_us` between polls:
+
+```text
+poll_sleep_us = 0 (default):  post | poll poll poll poll ...          | done
+poll_sleep_us = 20:           post | poll poll ... 500 µs | sleep poll | done
+```
+
+- **Why it is off by default:** a transfer that finishes shortly after the
+  500 µs window is noticed only when the worker wakes up, and Linux timer slack
+  makes a 20 µs sleep last about 70 µs. The cost is large relative to a
+  transfer of about a millisecond, such as a few MiB from a local NVMe drive,
+  and small relative to longer ones.
+- **Why the cutoff is a fixed time:** the longer sleeps of a growing backoff
+  overshoot mid-size transfers.
+- **Polls also drive I/O:** the NIXL POSIX backend submits at most 64
+  descriptors per poll, so a sleep can also delay the next submission when one
+  request holds more than 64 descriptors.
+
+The option applies to FILE and OBJECT storage. The worker checks for shutdown
+before every poll, so a sleep delays shutdown by at most its own length.
+
 RAII objects retain storage registrations, prepared-list handles, transfer
 handles, and unpublished temporary paths through completion. NIXL owns any
 file descriptors opened by a path-mode registration and closes them when the

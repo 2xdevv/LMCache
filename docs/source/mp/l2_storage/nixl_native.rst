@@ -86,7 +86,8 @@ Configuration reference
    * - ``backend_params``
      - ``{}``
      - String-to-string map passed to NIXL. A ``FILE_SEG`` backend also requires
-       ``file_path`` and accepts ``use_direct_io`` and ``shard_dirs``.
+       ``file_path`` and accepts ``use_direct_io`` and ``shard_dirs``. Every
+       backend accepts ``poll_sleep_us``; see :ref:`nixl-native-poll-sleep`.
    * - ``num_workers``
      - ``4``
      - Positive worker count. Each worker owns one NIXL agent, backend handle,
@@ -240,6 +241,40 @@ covers the complete LMCache object.
    reports ``supports_delete: false`` and rejects eviction configuration for
    ``OBJECT``. Objects remain until external bucket lifecycle or administrative
    tooling removes them.
+
+.. _nixl-native-poll-sleep:
+
+Lowering CPU use during long transfers
+--------------------------------------
+
+A worker polls NIXL until its transfer finishes. By default it polls without
+sleeping, which gives the lowest latency but keeps up to one CPU core busy per
+waiting worker. To free that CPU, set ``poll_sleep_us`` in ``backend_params``:
+
+.. code-block:: json
+
+   {
+     "type": "nixl_native",
+     "backend": "POSIX",
+     "backend_params": {
+       "file_path": "/mnt/shared/lmcache",
+       "use_direct_io": "true",
+       "poll_sleep_us": "20"
+     }
+   }
+
+The value is a string holding a whole number of microseconds; ``"0"`` is the
+default. The worker still polls without sleeping for the first 500 microseconds
+of each transfer, then sleeps this long between polls.
+
+- **Use it** when transfers take several milliseconds or more and wait on a
+  device or the network, for example direct I/O on a distributed filesystem, or
+  the ``OBJ`` backend.
+- **Leave it at 0** when transfers take about a millisecond, for example objects
+  of a few MiB on a local NVMe drive. A sleeping worker notices completion
+  later, and Linux makes a 20 microsecond sleep last about 70 microseconds.
+- **Expect little change** with buffered POSIX I/O on a local filesystem, where
+  most of the work is done before polling starts.
 
 Persistent identities
 ---------------------

@@ -185,15 +185,20 @@ def _make_posix_client(
     *,
     use_direct_io: bool = True,
     l1_alignment: int = _ALIGNMENT,
+    num_workers: int = 1,
+    poll_sleep_us: str | None = None,
 ) -> Any:
     """Create a public native NIXL client over one registered L1 arena."""
+    backend_params = {
+        "file_path": str(base_path),
+        "use_direct_io": str(use_direct_io).lower(),
+    }
+    if poll_sleep_us is not None:
+        backend_params["poll_sleep_us"] = poll_sleep_us
     return load_nixl_client_class()(
         backend="POSIX",
-        backend_params={
-            "file_path": str(base_path),
-            "use_direct_io": str(use_direct_io).lower(),
-        },
-        num_workers=1,
+        backend_params=backend_params,
+        num_workers=num_workers,
         l1_base=arena.data_ptr(),
         l1_size=arena.numel(),
         l1_alignment=l1_alignment,
@@ -728,6 +733,82 @@ def test_posix_client_direct_io_fallback_releases_file_descriptors(
 
     assert len(os.listdir("/proc/self/fd")) == post_initialization_baseline
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+def test_posix_client_poll_sleep_frees_cpu_while_waiting(tmp_path: Path) -> None:
+    """``poll_sleep_us`` lets waiting workers sleep; the default keeps spinning.
+
+    Direct reads leave the CPU idle while the device works. Workers that poll
+    without sleeping keep about one core each busy, and workers that sleep
+    between polls keep well under one core busy in total.
+    """
+    supported, reason = _supports_direct_io(tmp_path)
+    if not supported:
+        pytest.skip(reason)
+
+    num_workers = 4
+    object_size = 4 << 20
+    num_objects = 64
+    _, arena = _aligned_arena_to(2 * num_objects * object_size, _ALIGNMENT)
+    # Touch every page first so the measured loads do not pay page faults.
+    arena.fill_(29)
+    keys = [_client_key(index) for index in range(num_objects)]
+    source_views = [
+        _arena_view(arena, index * object_size, object_size)
+        for index in range(num_objects)
+    ]
+    destination_views = [
+        _arena_view(arena, (num_objects + index) * object_size, object_size)
+        for index in range(num_objects)
+    ]
+
+    def load_cores_busy(poll_sleep_us: str | None) -> float:
+        """Load every object and return the average number of busy cores."""
+        client = _make_posix_client(
+            tmp_path, arena, num_workers=num_workers, poll_sleep_us=poll_sleep_us
+        )
+        try:
+            cpu_before = time.process_time()
+            wall_before = time.monotonic()
+            future = client.submit_batch_get(keys, destination_views)
+            ok, error, results = _drain_client_completion(client, future, timeout=60.0)
+            cpu_time = time.process_time() - cpu_before
+            wall_time = time.monotonic() - wall_before
+        finally:
+            client.close()
+        assert ok, f"native NIXL load failed: {error}"
+        assert results is not None
+        assert list(results) == [True] * num_objects
+        return cpu_time / wall_time
+
+    store_client = _make_posix_client(tmp_path, arena, num_workers=num_workers)
+    try:
+        store_future = store_client.submit_batch_set(keys, source_views)
+        ok, error, _ = _drain_client_completion(
+            store_client, store_future, timeout=60.0
+        )
+        assert ok, f"native NIXL store failed: {error}"
+    finally:
+        store_client.close()
+
+    spinning = load_cores_busy(None)
+    sleeping = load_cores_busy("20")
+    assert sleeping < 1.0, f"{num_workers} workers kept {sleeping:.2f} cores busy"
+    assert spinning > 2 * sleeping, (
+        f"default kept {spinning:.2f} cores busy, poll_sleep_us=20 {sleeping:.2f}"
+    )
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+@pytest.mark.parametrize("value", ["", "-1", "1.5", "20us", " 20", "4294967296"])
+def test_posix_client_rejects_invalid_poll_sleep(tmp_path: Path, value: str) -> None:
+    """A ``poll_sleep_us`` that is not a 32-bit whole number fails startup."""
+    _, arena = _aligned_arena(_CHUNK_SIZE)
+    with pytest.raises(RuntimeError, match="poll_sleep_us"):
+        _make_posix_client(tmp_path, arena, poll_sleep_us=value).close()
 
 
 @requires_nixl_integration
