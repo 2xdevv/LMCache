@@ -198,14 +198,17 @@ class TransferRequest {
   TransferRequest& operator=(const TransferRequest&) = delete;
 
   void execute(const std::atomic<bool>& stop) {
+    if (stop.load(std::memory_order_acquire)) {
+      throw std::runtime_error("NIXL transfer cancelled during shutdown");
+    }
     nixl_status_t status = agent_.postXferReq(handle_);
     if (status < NIXL_SUCCESS) {
       check_nixl(status, "NIXL transfer submission");
     }
+    // Once posted, wait for the end even when stopping: releasing an active
+    // request does not stop its I/O on every backend, and the caller may free
+    // the L1 buffers as soon as close() returns.
     while (status == NIXL_IN_PROG) {
-      if (stop.load(std::memory_order_acquire)) {
-        throw std::runtime_error("NIXL transfer cancelled during shutdown");
-      }
       status = agent_.getXferStatus(handle_);
       if (status == NIXL_IN_PROG) std::this_thread::yield();
     }

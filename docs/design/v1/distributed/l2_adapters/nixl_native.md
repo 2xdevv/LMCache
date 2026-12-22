@@ -52,6 +52,13 @@ worker exists. Each worker then takes one prepared context. Shutdown is
 idempotent: `ConnectorBase` stops and joins workers before their contexts,
 registrations, agents, and backend handles are destroyed.
 
+A worker that sees the stop request does not post new transfers, but it waits
+for a transfer it has already posted. NIXL has no cancellation that works on
+every backend: releasing an active request can fail, or succeed while its I/O
+continues. Waiting guarantees that nothing accesses the L1 arena after
+`close()` returns, so the caller may free it. The cost is that `close()` takes
+as long as the storage needs to finish the posted transfers.
+
 The registered descriptor is exactly
 `[l1_base, l1_base + l1_size)`. Before a request reaches NIXL, the connector
 checks, without overflowing, that every nonempty buffer lies inside that range.

@@ -9,6 +9,8 @@ import errno
 import importlib.util
 import os
 import select
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -185,6 +187,7 @@ def _make_posix_client(
     *,
     use_direct_io: bool = True,
     l1_alignment: int = _ALIGNMENT,
+    extra_params: dict[str, str] | None = None,
 ) -> Any:
     """Create a public native NIXL client over one registered L1 arena."""
     return load_nixl_client_class()(
@@ -192,6 +195,7 @@ def _make_posix_client(
         backend_params={
             "file_path": str(base_path),
             "use_direct_io": str(use_direct_io).lower(),
+            **(extra_params or {}),
         },
         num_workers=1,
         l1_base=arena.data_ptr(),
@@ -728,6 +732,90 @@ def test_posix_client_direct_io_fallback_releases_file_descriptors(
 
     assert len(os.listdir("/proc/self/fd")) == post_initialization_baseline
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+def _wait_until_open_twice(path: Path, timeout: float = 10.0) -> None:
+    """Wait until this process holds a second file descriptor on a path."""
+    target = str(path.resolve())
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        opened = 0
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                opened += os.readlink(f"/proc/self/fd/{name}") == target
+            except FileNotFoundError:
+                continue  # Closed since the listing.
+        if opened >= 2:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"NIXL did not open {path}")
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+def test_close_waits_for_posted_transfer(tmp_path: Path) -> None:
+    """Finish a posted load before close() returns, and post no queued load.
+
+    The two files are replaced by named pipes, so each load stays in progress
+    until a child process writes its data. The test needs io_uring: the default
+    AIO queue already waits when NIXL destroys it.
+    """
+    _, arena = _aligned_arena(3 * _CHUNK_SIZE)
+    keys = [_client_key(1), _client_key(2)]
+    source = _arena_view(arena, 0, _CHUNK_SIZE)
+    views = [_arena_view(arena, i * _CHUNK_SIZE, _CHUNK_SIZE) for i in (1, 2)]
+    try:
+        client = _make_posix_client(
+            tmp_path, arena, use_direct_io=False, extra_params={"use_uring": "true"}
+        )
+    except RuntimeError as exc:
+        pytest.skip(f"NIXL POSIX backend cannot use io_uring here: {exc}")
+
+    pipe_fds: list[int] = []
+    writer: subprocess.Popen[bytes] | None = None
+    try:
+        future = client.submit_batch_set(keys, [source, source])
+        ok, error, _ = _drain_client_completion(client, future)
+        assert ok, f"native NIXL store failed: {error}"
+        paths = sorted(tmp_path.iterdir())
+        assert len(paths) == len(keys)
+        for path in paths:
+            path.unlink()
+            os.mkfifo(path)
+            # Holding a write end lets NIXL open the pipe without blocking.
+            pipe_fds.append(os.open(path, os.O_RDWR))
+        arena.zero_()
+
+        # The only worker posts the first load; the second one stays queued.
+        for key, view in zip(keys, views, strict=True):
+            client.submit_batch_get([key], [view])
+        _wait_until_open_twice(paths[0])
+        time.sleep(0.5)  # The transfer is posted right after the open.
+
+        # close() holds the GIL, so another process has to write the data. The
+        # late second write keeps a wrongly posted second load from hanging.
+        script = (
+            "import sys, time\n"
+            "for path, delay in zip(sys.argv[1:], (1, 4)):\n"
+            "    time.sleep(delay)\n"
+            f"    open(path, 'wb').write(b'\\x5a' * {_CHUNK_SIZE})\n"
+        )
+        writer = subprocess.Popen([sys.executable, "-c", script, *map(str, paths)])
+        client.close()
+
+        assert bytes(views[0]) == b"\x5a" * _CHUNK_SIZE, (
+            "close() returned before the posted load finished"
+        )
+        assert bytes(views[1]) == bytes(_CHUNK_SIZE), (
+            "a queued load was posted after close() began"
+        )
+    finally:
+        if writer is not None:
+            writer.kill()
+            writer.wait()
+        client.close()
+        for pipe_fd in pipe_fds:
+            os.close(pipe_fd)
 
 
 @requires_nixl_integration
